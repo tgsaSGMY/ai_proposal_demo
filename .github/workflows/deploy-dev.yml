@@ -1,4 +1,4 @@
-name: Deploy to Dev VPS
+name: Deploy to Staging (GCP)
 
 on:
   push:
@@ -70,24 +70,59 @@ jobs:
             NUXT_PUBLIC_DEMO_GRANT_ID=${{ secrets.NUXT_PUBLIC_DEMO_GRANT_ID }}
             NUXT_PUBLIC_DEMO_TEMPLATE_ID=${{ secrets.NUXT_PUBLIC_DEMO_TEMPLATE_ID }}
 
+  # Staging runs on GCP VM ai-proposal-staging (project gen-lang-client-0184781873).
+  # GitHub authenticates with Workload Identity Federation through the github-staging
+  # pool, which only trusts the dev branch, then reaches SSH through IAP.
   deploy:
     needs: build-and-push
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      GCP_PROJECT: gen-lang-client-0184781873
+      GCP_ZONE: asia-east1-c
+      GCP_VM: ai-proposal-staging
     steps:
-      - name: SSH into Dev VPS and Deploy
-        uses: appleboy/ssh-action@v1.0.3
-        env:
-            DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
-            DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
         with:
-          host: ${{ secrets.DEV_VPS_IP }}
-          username: root
-          key: ${{ secrets.DEV_VPS_SSH_KEY }}
-          envs: DOCKERHUB_USERNAME,DOCKERHUB_TOKEN
-          script: |
-            cd /opt/projects/ai-proposal-demo
-            git pull origin dev
-            echo "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin
-            docker compose -f docker-compose.beta.yml pull
-            docker compose -f docker-compose.beta.yml up -d
-            docker image prune -f
+          workload_identity_provider: projects/490245625700/locations/global/workloadIdentityPools/github-staging/providers/ai-proposal-dev
+          service_account: gh-deploy-staging@gen-lang-client-0184781873.iam.gserviceaccount.com
+
+      - name: Set up gcloud
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: SSH into Staging VM (via IAP) and Deploy
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          SSH_KEY: ${{ secrets.STAGING_GCP_VM_SSH_KEY }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          echo "ai-proposal-staging ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGdAQnEetEn7UeZbJQ8F7YSMiTHOq1weYdluadK3QiED" > ~/.ssh/known_hosts
+          # Docker Hub creds go over stdin, not the remote command line, so they
+          # don't show up in the VM's process list.
+          {
+            printf 'export DOCKERHUB_USERNAME=%q DOCKERHUB_TOKEN=%q\n' "$DOCKERHUB_USERNAME" "$DOCKERHUB_TOKEN"
+            # Braces make bash read the whole script before running any of it, so a
+            # command that reads stdin can't swallow the rest of the script.
+            cat <<'EOF'
+          {
+          cd /opt/projects/ai-proposal-demo
+          git pull origin dev
+          echo "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin
+          docker compose -f docker-compose.beta.yml pull
+          docker compose -f docker-compose.beta.yml up -d
+          docker image prune -f
+          }
+          EOF
+          } | ssh -i ~/.ssh/deploy_key \
+                -o BatchMode=yes \
+                -o StrictHostKeyChecking=yes \
+                -o HostKeyAlias=$GCP_VM \
+                -o ServerAliveInterval=30 \
+                -o ProxyCommand="gcloud compute start-iap-tunnel $GCP_VM 22 --listen-on-stdin --project=$GCP_PROJECT --zone=$GCP_ZONE --verbosity=warning" \
+                "root@$GCP_VM" 'bash -s'
