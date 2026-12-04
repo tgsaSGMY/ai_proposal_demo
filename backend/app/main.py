@@ -31,6 +31,7 @@ app.add_middleware(
         "http://localhost:3000",
         "http://localhost:3001",
         "https://demo-dev.172.233.79.222.nip.io",
+        "https://demo-dev.35.221.239.58.nip.io",
     ],
     allow_credentials=True,
     allow_methods=["*"],
